@@ -38,6 +38,7 @@ NOR_DRIVERS = \
 	%D%/fespi.c \
 	%D%/fm3.c \
 	%D%/fm4.c \
+	%D%/gd32f1x.c \
 	%D%/jtagspi.c \
 	%D%/kinetis.c \
 	%D%/kinetis_ke.c \
