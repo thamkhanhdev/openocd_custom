@@ -57,6 +57,7 @@
 #define GD32_DENSITY_REG    0x1FFFF7E0
 #define GD32_PAGE_SIZE      1024
 
+#define GD32_OB_BASE        0x1FFFF800
 #define GD32_WRITE_BUF_MAX  1024
 #define GD32_WRITE_BUF_MIN  64
 
@@ -236,7 +237,24 @@ FLASH_BANK_COMMAND_HANDLER(gd32f1x_flash_bank_command)
 	return ERROR_OK;
 }
 
-static void gd32f1x_report_protection(struct target *target);
+/* Returns PLEVEL (0 none, 1 low, 3 high) or -1 if FMC_OBSTAT cannot be read */
+static int gd32f1x_get_plevel(struct target *target)
+{
+	uint32_t obstat = 0;
+
+	if (target_read_u32(target, GD32_FMC_OBSTAT, &obstat) != ERROR_OK)
+		return -1;
+	return (obstat >> 1) & 3;
+}
+
+static void gd32f1x_report_protection(struct target *target)
+{
+	int plevel = gd32f1x_get_plevel(target);
+
+	if (plevel > 0)
+		LOG_ERROR("GD32F1x: chip is read-protected (PLEVEL=%d): debug erase/program "
+			  "is refused. Run 'gd32f1x unlock 0', then power-cycle the board", plevel);
+}
 
 /* ------------------------------------------------------------------ */
 /* Erase                                                               */
@@ -530,27 +548,6 @@ COMMAND_HANDLER(gd32f1x_handle_mass_erase_command)
 	return retval;
 }
 
-#define GD32_OB_BASE        0x1FFFF800
-
-/* Returns PLEVEL (0 none, 1 low, 3 high) or -1 if FMC_OBSTAT cannot be read */
-static int gd32f1x_get_plevel(struct target *target)
-{
-	uint32_t obstat = 0;
-
-	if (target_read_u32(target, GD32_FMC_OBSTAT, &obstat) != ERROR_OK)
-		return -1;
-	return (obstat >> 1) & 3;
-}
-
-static void gd32f1x_report_protection(struct target *target)
-{
-	int plevel = gd32f1x_get_plevel(target);
-
-	if (plevel > 0)
-		LOG_ERROR("GD32F1x: chip is read-protected (PLEVEL=%d): debug erase/program "
-			  "is refused. Run 'gd32f1x unlock 0', then power-cycle the board", plevel);
-}
-
 static void gd32f1x_dump_ob(struct command_invocation *cmd, struct target *target, const char *tag)
 {
 	uint32_t obstat = 0, w[3] = { 0, 0, 0 };
@@ -589,7 +586,190 @@ static int gd32f1x_unlock_ob(struct target *target)
 	return ERROR_OK;
 }
 
-COMMAND_HANDLER(gd32f1x_handle_unlock_command)
+/*
+ * Option byte image: the SPC pair first, then USER/DATA/WP at their defaults
+ * (each value byte followed by its complement byte), 0x800..0x80B.
+ */
+#define GD32_SPC_NONE       0x5AA5	/* SPC=0xA5, SPC_N=0x5A: no protection */
+#define GD32_SPC_LOW        0x44BB	/* SPC=0xBB, SPC_N=0x44: protection level low (reversible) */
+#define GD32_OB_DEFAULT_HW  0x00FF
+
+static void gd32f1x_ob_image(uint16_t spc, uint32_t words[3])
+{
+	words[0] = ((uint32_t)GD32_OB_DEFAULT_HW << 16) | spc;
+	words[1] = ((uint32_t)GD32_OB_DEFAULT_HW << 16) | GD32_OB_DEFAULT_HW;
+	words[2] = words[1];
+}
+
+/* Program one halfword of the option bytes and verify it by read-back */
+static bool gd32f1x_ob_write_half(struct target *target, uint32_t addr, uint16_t value)
+{
+	uint16_t readback = 0;
+
+	/* The write status is unreliable on ST-Link, so judge by read-back */
+	target_write_u16(target, addr, value);
+	alive_sleep(5);
+	gd32f1x_wait_status_busy(target, 500);
+
+	for (int attempt = 0; attempt < 3; attempt++) {
+		if (target_read_u16(target, addr, &readback) == ERROR_OK && readback == value)
+			return true;
+		alive_sleep(5);
+	}
+	return false;
+}
+
+/* Erase the option byte block */
+static int gd32f1x_ob_erase(struct target *target)
+{
+	int retval = gd32f1x_unlock_ob(target);
+	if (retval != ERROR_OK)
+		return retval;
+
+	gd32f1x_clear_status(target);
+	retval = gd32f1x_wait_status_busy(target, 500);
+	if (retval != ERROR_OK)
+		return retval;
+
+	target_write_u32(target, GD32_FMC_CTL, FMC_CTL_OBER | FMC_CTL_OBWEN);
+	target_write_u32(target, GD32_FMC_CTL, FMC_CTL_OBER | FMC_CTL_OBWEN | FMC_CTL_START);
+	retval = gd32f1x_wait_status_busy(target, 2000);
+	target_write_u32(target, GD32_FMC_CTL, FMC_CTL_OBWEN);
+	return retval;
+}
+
+/* Read the option bytes back and compare with the wanted image */
+static int gd32f1x_ob_verify(struct command_invocation *cmd, struct target *target, uint16_t spc)
+{
+	uint32_t want[3];
+	int retval = ERROR_OK;
+
+	gd32f1x_ob_image(spc, want);
+	for (unsigned int i = 0; i < 3; i++) {
+		uint32_t rb = 0;
+		target_read_u32(target, GD32_OB_BASE + 4 * i, &rb);
+		command_print(cmd, "    OB word %u: want 0x%08" PRIx32 " read 0x%08" PRIx32,
+			      i, want[i], rb);
+		if (rb != want[i])
+			retval = ERROR_FLASH_OPERATION_FAILED;
+	}
+	return retval;
+}
+
+/* Method 0: halfword programs from the debug port, one at a time */
+static int gd32f1x_ob_program_halfwords(struct command_invocation *cmd,
+					struct target *target, uint16_t spc)
+{
+	int retval = gd32f1x_unlock_ob(target);
+	if (retval != ERROR_OK)
+		return retval;
+
+	gd32f1x_clear_status(target);
+	target_write_u32(target, GD32_FMC_CTL, FMC_CTL_OBPG | FMC_CTL_OBWEN);
+
+	for (unsigned int i = 0; i < 6; i++) {
+		uint16_t v = (i == 0) ? spc : GD32_OB_DEFAULT_HW;
+		if (!gd32f1x_ob_write_half(target, GD32_OB_BASE + 2 * i, v)) {
+			uint32_t stat = 0, ctl = 0;
+			target_read_u32(target, GD32_FMC_STAT, &stat);
+			target_read_u32(target, GD32_FMC_CTL, &ctl);
+			command_print(cmd, "    halfword %u failed (STAT=0x%08" PRIx32
+				      " CTL=0x%08" PRIx32 ")", i, stat, ctl);
+			break;
+		}
+	}
+	target_write_u32(target, GD32_FMC_CTL, FMC_CTL_OBWEN);
+	return gd32f1x_ob_verify(cmd, target, spc);
+}
+
+/* Method 1: the core executes the halfword stores and waits for BUSY after each */
+static int gd32f1x_ob_program_cpu(struct command_invocation *cmd,
+				  struct target *target, uint16_t spc)
+{
+	/* r0 = OB base, r1 = SPC halfword, r2 = default halfword, r4 = FMC base */
+	static const uint16_t strh[6] = { 0x8001, 0x8042, 0x8082, 0x80c2, 0x8102, 0x8142 };
+	uint8_t code[2 * (6 * 5 + 1)];
+	size_t n = 0;
+
+#define PUT16(v) do { code[n++] = (v) & 0xFF; code[n++] = ((v) >> 8) & 0xFF; } while (0)
+	for (unsigned int i = 0; i < 6; i++) {
+		PUT16(strh[i]);		/* strh r1/r2, [r0, #2*i]          */
+		PUT16(0x68e5);		/* w: ldr  r5, [r4, #12]  FMC_STAT */
+		PUT16(0x2601);		/*    movs r6, #1                  */
+		PUT16(0x4235);		/*    tst  r5, r6             BUSY */
+		PUT16(0xd1fb);		/*    bne  w                       */
+	}
+	PUT16(0xbe00);			/* bkpt #0 */
+#undef PUT16
+
+	struct working_area *area;
+	struct reg_param regs[4];
+	struct armv7m_algorithm armv7m_info = {
+		.common_magic = ARMV7M_COMMON_MAGIC,
+		.core_mode = ARM_MODE_THREAD,
+	};
+
+	int retval = gd32f1x_unlock_ob(target);
+	if (retval != ERROR_OK)
+		return retval;
+
+	if (target_alloc_working_area(target, n, &area) != ERROR_OK)
+		return ERROR_TARGET_RESOURCE_NOT_AVAILABLE;
+
+	retval = target_write_buffer(target, area->address, n, code);
+	if (retval == ERROR_OK) {
+		init_reg_param(&regs[0], "r0", 32, PARAM_OUT);
+		init_reg_param(&regs[1], "r1", 32, PARAM_OUT);
+		init_reg_param(&regs[2], "r2", 32, PARAM_OUT);
+		init_reg_param(&regs[3], "r4", 32, PARAM_OUT);
+		buf_set_u32(regs[0].value, 0, 32, GD32_OB_BASE);
+		buf_set_u32(regs[1].value, 0, 32, spc);
+		buf_set_u32(regs[2].value, 0, 32, GD32_OB_DEFAULT_HW);
+		buf_set_u32(regs[3].value, 0, 32, GD32_FMC_BASE);
+
+		gd32f1x_clear_status(target);
+		target_write_u32(target, GD32_FMC_CTL, FMC_CTL_OBPG | FMC_CTL_OBWEN);
+		retval = target_run_algorithm(target, 0, NULL, 4, regs,
+					      area->address, 0, 3000, &armv7m_info);
+		for (int i = 0; i < 4; i++)
+			destroy_reg_param(&regs[i]);
+		command_print(cmd, "    run_algorithm rc=%d", retval);
+	}
+	target_free_working_area(target, area);
+
+	gd32f1x_wait_status_busy(target, 500);
+	target_write_u32(target, GD32_FMC_CTL, FMC_CTL_OBWEN);
+	return gd32f1x_ob_verify(cmd, target, spc);
+}
+
+/*
+ * Erase the option bytes and program the image for the given SPC pair.
+ * Every method starts from a freshly erased block: a failed attempt leaves
+ * half-programmed cells behind, so the next one would fail with PGERR.
+ */
+static int gd32f1x_ob_set_spc(struct command_invocation *cmd, struct target *target, uint16_t spc)
+{
+	int retval = ERROR_FAIL;
+
+	for (unsigned int m = 0; m < 2 && retval != ERROR_OK; m++) {
+		command_print(cmd, "method %u: halfword %s", m,
+			      m == 0 ? "writes from the debug port" : "stores executed by the core");
+
+		int er = gd32f1x_ob_erase(target);
+		if (er != ERROR_OK) {
+			command_print(cmd, "    option byte erase failed (rc=%d)", er);
+			continue;
+		}
+
+		retval = (m == 0) ? gd32f1x_ob_program_halfwords(cmd, target, spc)
+				  : gd32f1x_ob_program_cpu(cmd, target, spc);
+		command_print(cmd, "    -> %s", retval == ERROR_OK ? "OK" : "failed");
+	}
+	return retval;
+}
+
+/* Shared body of "gd32f1x unlock" and "gd32f1x lock" */
+COMMAND_HELPER(gd32f1x_ob_command, uint16_t spc)
 {
 	if (CMD_ARGC < 1)
 		return ERROR_COMMAND_SYNTAX_ERROR;
@@ -604,92 +784,37 @@ COMMAND_HANDLER(gd32f1x_handle_unlock_command)
 		return ERROR_TARGET_NOT_HALTED;
 
 	gd32f1x_dump_ob(CMD, target, "before");
-
-	/* Step 1: erase the option bytes */
-	gd32f1x_clear_status(target);
-	retval = gd32f1x_unlock_ob(target);
-	if (retval != ERROR_OK)
-		return retval;
-
-	target_write_u32(target, GD32_FMC_CTL, FMC_CTL_OBER | FMC_CTL_OBWEN);
-	target_write_u32(target, GD32_FMC_CTL, FMC_CTL_OBER | FMC_CTL_OBWEN | FMC_CTL_START);
-	retval = gd32f1x_wait_status_busy(target, 1000);
-	if (retval != ERROR_OK) {
-		target_write_u32(target, GD32_FMC_CTL, 0);
-		command_print(CMD, "option byte erase failed");
-		return retval;
-	}
-
-	/* Reload option bytes (this also resets the chip, which re-locks the FMC) */
-	target_write_u32(target, GD32_FMC_CTL, FMC_CTL_OBRLD | FMC_CTL_OBWEN);
-	alive_sleep(200);
-
-	/* Step 2: program SPC=0xA5/0x5A (no protection) and 0xFF/0x00 pairs for the rest */
-	gd32f1x_clear_status(target);
-	retval = gd32f1x_unlock_ob(target);
-	if (retval != ERROR_OK)
-		return retval;
-
-	static const uint16_t ob_halfwords[] = {
-		0x5AA5, /* 0x800: SPC, SPC_N   */
-		0x00FF, /* 0x802: USER, USER_N */
-		0x00FF, /* 0x804: DATA[7:0]    */
-		0x00FF, /* 0x806: DATA[15:8]   */
-		0x00FF, /* 0x808: WP[7:0]      */
-		0x00FF, /* 0x80A: WP[15:8]     */
-	};
-
-	target_write_u32(target, GD32_FMC_CTL, FMC_CTL_OBPG | FMC_CTL_OBWEN);
-	retval = ERROR_OK;
-	for (unsigned int i = 0; i < ARRAY_SIZE(ob_halfwords); i++) {
-		uint32_t addr = GD32_OB_BASE + 2 * i;
-		uint16_t readback = 0;
-		bool ok = false;
-
-		/*
-		 * The AHB write stalls while the FMC programs the halfword, and some
-		 * ST-Link firmwares report that as a failed transfer even though the
-		 * data gets programmed.  So the write status is not trusted: wait for
-		 * the FMC, then judge by read-back.
-		 */
-		if (target_write_u16(target, addr, ob_halfwords[i]) != ERROR_OK)
-			LOG_DEBUG("GD32F1x: write status error at 0x%08" PRIx32 ", checking by read-back", addr);
-		alive_sleep(5);
-		gd32f1x_wait_status_busy(target, 200);
-
-		for (int attempt = 0; attempt < 3 && !ok; attempt++) {
-			if (target_read_u16(target, addr, &readback) == ERROR_OK &&
-			    readback == ob_halfwords[i])
-				ok = true;
-			else
-				alive_sleep(5);
-		}
-		if (!ok) {
-			command_print(CMD, "option byte program failed at 0x%08" PRIx32
-				      " (wanted 0x%04x, read 0x%04x)", addr, ob_halfwords[i], readback);
-			retval = ERROR_FLASH_OPERATION_FAILED;
-			break;
-		}
-	}
-	target_write_u32(target, GD32_FMC_CTL, FMC_CTL_OBWEN);
-
-	/* Step 3: read back before reloading */
+	retval = gd32f1x_ob_set_spc(CMD, target, spc);
 	gd32f1x_dump_ob(CMD, target, "programmed");
-	if (retval == ERROR_OK) {
-		uint32_t w0 = 0;
-		if (target_read_u32(target, GD32_OB_BASE, &w0) != ERROR_OK || (w0 & 0xFFFF) != 0x5AA5) {
-			command_print(CMD, "option byte verify FAILED (SPC pair is not A5/5A)");
-			retval = ERROR_FLASH_OPERATION_FAILED;
-		}
+
+	if (retval != ERROR_OK) {
+		command_print(CMD, "FAILED: option bytes may be blank or odd, "
+			      "send this whole output for analysis");
+		return retval;
 	}
 
-	if (retval == ERROR_OK) {
-		target_write_u32(target, GD32_FMC_CTL, FMC_CTL_OBRLD | FMC_CTL_OBWEN);
-		alive_sleep(200);
-		gd32f1x_dump_ob(CMD, target, "after reload");
-		command_print(CMD, "gd32f1x unlocked. Power-cycle the board, then flash.");
-	}
-	return retval;
+	/* Reload the option bytes (the chip resets itself) so they take effect */
+	target_write_u32(target, GD32_FMC_CTL, FMC_CTL_OBRLD | FMC_CTL_OBWEN);
+	alive_sleep(300);
+	gd32f1x_dump_ob(CMD, target, "after reload");
+
+	if (spc == GD32_SPC_NONE)
+		command_print(CMD, "gd32f1x unlocked (the chip mass-erased the flash). "
+			      "Power-cycle the board, then flash.");
+	else
+		command_print(CMD, "gd32f1x locked (protection level low): debug access to "
+			      "flash is refused until 'gd32f1x unlock'. Power-cycle the board.");
+	return ERROR_OK;
+}
+
+COMMAND_HANDLER(gd32f1x_handle_unlock_command)
+{
+	return CALL_COMMAND_HANDLER(gd32f1x_ob_command, GD32_SPC_NONE);
+}
+
+COMMAND_HANDLER(gd32f1x_handle_lock_command)
+{
+	return CALL_COMMAND_HANDLER(gd32f1x_ob_command, GD32_SPC_LOW);
 }
 
 static const struct command_registration gd32f1x_exec_command_handlers[] = {
@@ -705,7 +830,14 @@ static const struct command_registration gd32f1x_exec_command_handlers[] = {
 		.handler = gd32f1x_handle_unlock_command,
 		.mode = COMMAND_EXEC,
 		.usage = "bank_id",
-		.help = "Unlock flash and option bytes",
+		.help = "Remove read protection (the chip then mass-erases the flash)",
+	},
+	{
+		.name = "lock",
+		.handler = gd32f1x_handle_lock_command,
+		.mode = COMMAND_EXEC,
+		.usage = "bank_id",
+		.help = "Set protection level low (reversible with 'unlock')",
 	},
 	COMMAND_REGISTRATION_DONE
 };
